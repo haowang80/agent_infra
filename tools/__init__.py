@@ -4,14 +4,18 @@ tools/ — 业务工具集合
 每个模块是一组领域工具函数，通过 register_tools() 统一注册到 ToolRegistry。
 这样 Agent 可以按需声明工具依赖，而不用关心工具内部实现。
 """
+from functools import partial
+
+from core.memory import MemoryStore
 from core.tools import Tool, ToolRegistry
 
 from .order_tools import search_orders, track_logistics, get_order_status
 from .faq_tools import search_knowledge_base
 from .complaint_tools import calculate_refund, create_complaint_ticket
+from .memory_tools import save_memory, recall_memory
 
 
-def register_tools(registry: ToolRegistry) -> None:
+def register_tools(registry: ToolRegistry, memory_store: MemoryStore = None) -> None:
     """
     注册全部示例工具到传入的 ToolRegistry。
     实际项目中，也可以按模块分批注册。
@@ -108,3 +112,41 @@ def register_tools(registry: ToolRegistry) -> None:
         required=["user_id", "issue"],
         tags=["complaint", "write"],
     ))
+
+    # ── 记忆类工具 ─────────────────────────────────────────────
+    # 使用 functools.partial 把 memory_store 绑定到工具函数
+    # 这样 Agent 调用时无需关心 store 从哪来
+    if memory_store is not None:
+        registry.register(Tool(
+            name="save_memory",
+            description="保存一条记忆，例如用户偏好或中间决策",
+            fn=partial(save_memory, store=memory_store),
+            schema={
+                "type": "object",
+                "properties": {
+                    "key":     {"type": "string", "description": "记忆键"},
+                    "value":   {"type": "string", "description": "记忆值"},
+                    "scope":   {"type": "string", "description": "作用域: session/user/global"},
+                    "scope_id":{"type": "string", "description": "作用域 ID，例如 session_id 或 user_id"},
+                },
+            },
+            required=["key", "value"],
+            tags=["memory", "write"],
+        ))
+
+        registry.register(Tool(
+            name="recall_memory",
+            description="检索与 query 相关的历史记忆",
+            fn=partial(recall_memory, store=memory_store),
+            schema={
+                "type": "object",
+                "properties": {
+                    "query":   {"type": "string", "description": "检索关键词"},
+                    "scope":   {"type": "string", "description": "作用域: session/user/global"},
+                    "scope_id":{"type": "string", "description": "作用域 ID"},
+                    "top_k":   {"type": "integer", "description": "返回条数"},
+                },
+            },
+            required=["query"],
+            tags=["memory", "read"],
+        ))

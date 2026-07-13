@@ -1,8 +1,8 @@
 # Agent Infra — 轻量级多 Agent 客服系统基础设施
 
-这是一个**纯 Python 标准库实现**的 Agent 平台基础设施 Demo。它展示了一个生产级 Agent 系统所需的核心工程能力：路由、执行、工具调用、MCP 协议适配、熔断、追踪、计费、并发扇出。
+这是一个**纯 Python 标准库实现**的 Agent 平台基础设施 Demo。它展示了一个生产级 Agent 系统所需的核心工程能力：路由、执行、工具调用、MCP 协议适配、记忆、熔断、追踪、计费、并发扇出。
 
-项目本身不是一个完整 LLM 应用，而是一个**可扩展的运行时骨架**。业务 Agent 只写业务逻辑，所有横切关注点（tracing、billing、tool execution、MCP）都通过基础设施层解耦注入。
+项目本身不是一个完整 LLM 应用，而是一个**可扩展的运行时骨架**。业务 Agent 只写业务逻辑，所有横切关注点（tracing、billing、tool execution、memory、MCP）都通过基础设施层解耦注入。
 
 ---
 
@@ -15,9 +15,11 @@
   - [2. Hook 机制](#2-hook-机制)
   - [3. Tool System](#3-tool-system)
   - [4. MCP 协议适配](#4-mcp-协议适配)
-  - [5. 熔断器](#5-熔断器)
-  - [6. 分布式追踪](#6-分布式追踪)
-  - [7. 计费与预算](#7-计费与预算)
+  - [5. 记忆系统](#5-记忆系统)
+  - [5.1. 语义记忆](#51-语义记忆)
+  - [6. 熔断器](#6-熔断器)
+  - [7. 分布式追踪](#7-分布式追踪)
+  - [8. 计费与预算](#8-计费与预算)
 - [执行流程](#执行流程)
 - [Demo 场景](#demo-场景)
 - [扩展方向](#扩展方向)
@@ -54,13 +56,16 @@ agent_infra/
 │   ├── registry.py        # Agent 注册中心：capability-based 发现
 │   ├── tools.py           # 本地工具系统
 │   ├── mcp.py             # MCP（Model Context Protocol）协议适配层
+│   ├── memory.py          # 记忆存储抽象与实现
+│   ├── semantic_memory.py # 语义记忆：Embedding + 向量检索
 │   ├── monitoring.py      # 分布式追踪 + 聚合指标
 │   └── billing.py         # Token 计费 + 预算控制
 ├── tools/                  # 本地业务工具集合
 │   ├── __init__.py        # 工具统一注册入口
 │   ├── order_tools.py     # 订单/物流工具
 │   ├── faq_tools.py       # 知识库检索工具
-│   └── complaint_tools.py # 退款/工单工具
+│   ├── complaint_tools.py # 退款/工单工具
+│   └── memory_tools.py    # 记忆保存/检索工具
 ├── mcp_servers/            # MCP Server 示例
 │   └── weather_server.py  # 天气查询 MCP Server（stdio 协议）
 ├── mock_llm.py            # Mock LLM：模拟延迟、意图分类、实体抽取、领域回答
@@ -134,7 +139,44 @@ MCP（Model Context Protocol）是 Anthropic 提出的开放协议，用于让 L
 
 示例 MCP Server：[`mcp_servers/weather_server.py`](mcp_servers/weather_server.py) 暴露 `get_weather(city, unit)`。
 
-### 5. 熔断器
+### 5. 记忆系统
+
+[`core/memory.py`](core/memory.py) 提供记忆存储抽象：
+
+- `MemoryStore`：抽象接口（save / recall / get / delete）
+- `InMemoryMemoryStore`：内存实现，适合 Demo 和测试
+- `FileMemoryStore`：JSONL 持久化，进程重启后记忆不丢失
+- `MemoryScope`：作用域（`session` / `user` / `global`）
+
+使用方式：
+
+```python
+# 直接调用
+await agent.remember("address", "上海", scope=MemoryScope.SESSION, scope_id=ctx.session_id)
+items = await agent.recall("地址", scope=MemoryScope.SESSION, scope_id=ctx.session_id)
+
+# 或通过工具调用
+await tool_executor.execute("save_memory", args={"key": "language", "value": "chinese"})
+```
+
+#### 5.1. 语义记忆
+
+[`core/semantic_memory.py`](core/semantic_memory.py) 在普通记忆之上增加**向量语义检索**：
+
+- `EmbeddingProvider`：文本嵌入模型抽象
+- `MockEmbeddingProvider`：零依赖 Demo 嵌入模型（基于 token 哈希生成确定性向量）
+- `SemanticMemoryStore`：保存记忆时生成向量，recall 时按余弦相似度返回 top_k 结果
+- 生产环境只需实现真实的 `EmbeddingProvider`（OpenAI / HuggingFace / 自研模型）并注入
+
+```python
+from core.semantic_memory import SemanticMemoryStore, MockEmbeddingProvider
+
+semantic_memory = SemanticMemoryStore(embedding_provider=MockEmbeddingProvider(dim=64))
+await semantic_memory.save("city", "城市是北京", scope=MemoryScope.USER, scope_id="U1001")
+hits = await semantic_memory.recall("城市", scope=MemoryScope.USER, scope_id="U1001", top_k=1)
+```
+
+### 6. 熔断器
 
 [`CircuitBreaker`](core/harness.py) 标准三态实现：
 
@@ -144,7 +186,7 @@ MCP（Model Context Protocol）是 Anthropic 提出的开放协议，用于让 L
 
 集成在 [`Harness.run()`](core/harness.py) 中，防止单个 Agent 故障扩散。
 
-### 6. 分布式追踪
+### 7. 分布式追踪
 
 [`Tracer`](core/monitoring.py) 基于 `AgentContext` 的 `trace_id` / `span_id` / `parent_span_id` 构建调用树。
 
@@ -152,7 +194,7 @@ MCP（Model Context Protocol）是 Anthropic 提出的开放协议，用于让 L
 - `print_trace()` 可视化单次请求的 Agent 调用链
 - `print_metrics()` 输出 P50/P99 延迟、调用次数、错误数
 
-### 7. 计费与预算
+### 8. 计费与预算
 
 [`BillingTracker`](core/billing.py) 按 Agent / Session 归因 Token 成本：
 
@@ -187,7 +229,7 @@ RouterAgent
 
 ## Demo 场景
 
-[`demo.py`](demo.py) 演示了 7 个场景：
+[`demo.py`](demo.py) 演示了 9 个场景：
 
 | 场景 | 说明 |
 |------|------|
@@ -198,6 +240,8 @@ RouterAgent
 | 5 并行扇出 | `runtime.execute_parallel()` 同时执行多个 Agent |
 | 6 工具参数校验 | ToolExecutor 拦截缺参、类型错误 |
 | 7 MCP 外部工具 | 通过 stdio 连接 weather MCP Server 并调用 `get_weather` |
+| 8 Memory 记忆 | 跨轮次保存/检索用户偏好 |
+| 9 Semantic Memory | 基于 Embedding + 向量相似度的语义检索 |
 
 ---
 
@@ -205,7 +249,6 @@ RouterAgent
 
 | 能力 | 说明 |
 |------|------|
-| **Memory** | 添加短期/长期记忆存储，支持多轮对话 |
 | **Sandbox** | 为代码生成类 Agent 提供安全执行环境 |
 | **Guardrails** | 输入/输出/动作安全策略，防止注入和误操作 |
 | **Planner** | 复杂任务拆解 + ReAct / Plan-and-Execute |

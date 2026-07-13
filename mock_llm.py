@@ -24,7 +24,7 @@ class LLMResponse:
 _INTENT_RULES: dict[str, list[str]] = {
     "order_query": ["订单", "快递", "发货", "物流", "包裹", "到了吗", "查询", "寄到"],
     "complaint":   ["投诉", "差评", "退款", "不满意", "坏了", "质量差", "赔偿"],
-    "faq":         ["怎么", "什么", "如何", "为什么", "介绍", "说明", "帮助", "政策"],
+    "faq":         ["怎么", "什么", "如何", "为什么", "介绍", "说明", "帮助", "政策", "退货", "运费"],
 }
 
 async def mock_classify_intent(message: str) -> LLMResponse:

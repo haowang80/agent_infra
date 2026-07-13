@@ -2,17 +2,17 @@
 BaseAgent — 所有 agent 的基类
 职责: 定义接口契约，不含任何业务逻辑。
 
-子类只需实现 _run()，infra 层 (harness/runtime/billing/tracing)
+子类只需实现 _run()，infra 层 (harness/runtime/billing/tracing/memory)
 完全透明，无需感知。
 
-新增 Tool 支持:
-  - 子类在 __init__ 中声明 tools=["tool_name", ...]
-  - 通过 set_tool_executor() 注入 ToolExecutor
-  - 子类在 _run() 中调用 self.execute_tool(name, args) 使用工具
+新增支持:
+  - Tool : 子类声明 tools=[...]，通过 set_tool_executor() 注入，调用 self.execute_tool()
+  - Memory: 通过 set_memory_store() 注入，调用 self.remember() / self.recall()
 """
 from abc import ABC, abstractmethod
-from typing import Optional
+from typing import Any, Optional
 
+from core.memory import MemoryItem, MemoryScope, MemoryStore
 from core.runtime import AgentContext, AgentResult
 from core.tools import ToolExecutor, ToolResult
 
@@ -30,6 +30,7 @@ class BaseAgent(ABC):
         self.description  = description
         self.tools        = tools or []  # 本 Agent 声明需要的工具名列表
         self._tool_executor: Optional[ToolExecutor] = None
+        self._memory_store: Optional[MemoryStore] = None
 
     def set_tool_executor(self, executor: ToolExecutor) -> None:
         """
@@ -54,6 +55,36 @@ class BaseAgent(ABC):
                 success=False,
             )
         return await self._tool_executor.execute(name, args)
+
+    def set_memory_store(self, store: MemoryStore) -> None:
+        """由外部 infra 注入 MemoryStore"""
+        self._memory_store = store
+
+    async def remember(
+        self,
+        key: str,
+        value: Any,
+        scope: str = MemoryScope.SESSION,
+        scope_id: str = "",
+    ) -> None:
+        """
+        保存记忆。
+        未配置 MemoryStore 时静默跳过，不中断业务逻辑。
+        """
+        if self._memory_store is not None:
+            await self._memory_store.save(key, value, scope=scope, scope_id=scope_id)
+
+    async def recall(
+        self,
+        query: str,
+        scope: str = MemoryScope.SESSION,
+        scope_id: str = "",
+        top_k: int = 5,
+    ) -> list[MemoryItem]:
+        """检索记忆。未配置时返回空列表。"""
+        if self._memory_store is None:
+            return []
+        return await self._memory_store.recall(query, scope=scope, scope_id=scope_id, top_k=top_k)
 
     @abstractmethod
     async def _run(self, message: str, context: AgentContext) -> AgentResult:

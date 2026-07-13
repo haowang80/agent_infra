@@ -9,6 +9,8 @@ demo.py — 智能客服系统完整演示
   场景 5  并行扇出       → runtime.execute_parallel()
   场景 6  工具参数校验   → 错误入参被 ToolExecutor 拦截
   场景 7  MCP 外部工具   → 通过 stdio 连接 MCP Server 并调用远程工具
+  场景 8  Memory 记忆    → 跨轮次保存/检索用户偏好
+  场景 9  Semantic Memory → 基于向量相似度的语义检索
 
 运行: python demo.py
 依赖: Python 3.11+，无第三方包
@@ -21,7 +23,9 @@ from core.registry   import AgentRegistry, HealthStatus
 from core.harness    import Harness
 from core.monitoring import Tracer
 from core.billing    import BillingTracker
-from core.tools      import ToolRegistry, ToolExecutor
+from core.memory           import MemoryScope, InMemoryMemoryStore
+from core.semantic_memory  import SemanticMemoryStore, MockEmbeddingProvider
+from core.tools            import ToolRegistry, ToolExecutor
 from core.mcp        import MCPClient, StdioMCPTransport, MCPAdapter
 
 from agents.faq       import FAQAgent
@@ -43,29 +47,34 @@ async def bootstrap():
     tracer   = Tracer()
     billing  = BillingTracker(session_budget_usd=0.50)
 
+    # ── 初始化 Memory Store ──────────────────────────────────────
+    print("[ 1/6  Memory: 初始化记忆存储 ]")
+    memory_store = InMemoryMemoryStore()
+
     # ── 注册本地 Tools ───────────────────────────────────────────
-    print("[ 1/5  ToolRegistry: 注册本地 Tools ]")
+    print("\n[ 2/6  ToolRegistry: 注册本地 Tools ]")
     tool_registry = ToolRegistry()
-    register_tools(tool_registry)
+    register_tools(tool_registry, memory_store=memory_store)
     tool_executor = ToolExecutor(tool_registry, default_timeout=5.0)
 
     # ── 注册业务 Agents ──────────────────────────────────────────
-    print("\n[ 2/5  Registry: 注册 Agents ]")
+    print("\n[ 3/6  Registry: 注册 Agents ]")
     faq_agent       = FAQAgent()
     order_agent     = OrderAgent()
     complaint_agent = ComplaintAgent()
 
-    # 把 ToolExecutor 注入到每个业务 Agent
+    # 把 ToolExecutor 和 MemoryStore 注入到每个业务 Agent
     # Agent 在 __init__ 中声明了 tools=[...]，注入时会校验工具是否存在
     for agent in [faq_agent, order_agent, complaint_agent]:
         agent.set_tool_executor(tool_executor)
+        agent.set_memory_store(memory_store)
         registry.register(agent)
 
     # ── 挂载 Hooks (Harness Engineering) ────────────────────────
     # 关键: tracing / billing 逻辑完全与 agent 代码解耦
     # 通过 hook 注入，不修改任何 agent 代码即可添加横切关注点
 
-    print("\n[ 3/5  Harness: 注册 Hooks ]")
+    print("\n[ 4/6  Harness: 注册 Hooks ]")
 
     async def hook_trace_pre(agent, message, context):
         tracer.start_span(context, agent.name)
@@ -92,7 +101,7 @@ async def bootstrap():
     # ── 连接 MCP Server ──────────────────────────────────────────
     # MCP (Model Context Protocol) 允许外部服务以标准协议暴露工具。
     # 这里通过 stdio 启动一个 demo MCP Server，把其工具镜像到本地 ToolRegistry。
-    print("\n[ 4/5  MCP: 连接外部 MCP Server ]")
+    print("\n[ 5/6  MCP: 连接外部 MCP Server ]")
     mcp_transport = StdioMCPTransport([sys.executable, "mcp_servers/weather_server.py"])
     mcp_client    = MCPClient(mcp_transport)
     await mcp_client.initialize()
@@ -101,11 +110,11 @@ async def bootstrap():
     await mcp_adapter.register_mcp_tools(tags=["mcp", "external"])
 
     # ── 构建 RouterAgent ─────────────────────────────────────────
-    print("\n[ 5/5  RouterAgent: 初始化 ]")
+    print("\n[ 6/6  RouterAgent: 初始化 ]")
     router = RouterAgent(registry, harness)
 
     return harness, router, registry, tracer, billing, runtime, \
-           faq_agent, order_agent, complaint_agent, tool_executor, mcp_client
+           faq_agent, order_agent, complaint_agent, tool_executor, mcp_client, memory_store
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -137,7 +146,7 @@ async def main():
     print("═" * 56)
 
     harness, router, registry, tracer, billing, runtime, \
-        faq_agent, order_agent, complaint_agent, tool_executor, mcp_client = await bootstrap()
+        faq_agent, order_agent, complaint_agent, tool_executor, mcp_client, memory_store = await bootstrap()
 
     # ── 场景 1-3: 基础路由 ───────────────────────────────────────
     scenarios = [
@@ -223,6 +232,67 @@ async def main():
     # 缺少必填参数同样会被校验拦截
     bad_weather = await tool_executor.execute("get_weather", args={})
     print(f"  ✗ MCP missing arg: {bad_weather.content}")
+
+    # ── 场景 8: Memory 记忆 ───────────────────────────────────────
+    print(f"\n{'═'*56}")
+    print("  场景 8  Memory — 跨轮次保存/检索用户偏好")
+    print("═" * 56)
+
+    # 第 1 轮：用户告诉系统自己的地址
+    ctx_mem = AgentContext()
+    print("  [turn 1] 我住在上海")
+    result1 = await harness.run(router, "我住在上海", ctx_mem)
+    print(f"  回复: {result1.content[:120]}…")
+
+    # 第 2 轮：同一 session，用户没有重复地址，但 Agent 通过 memory 记得
+    print("\n  [turn 2] 退货的话运费谁出？")
+    result2 = await harness.run(router, "退货的话运费谁出？", ctx_mem)
+    print(f"  回复: {result2.content[:120]}…")
+
+    # 直接展示记忆存储内容
+    print("\n  [memory dump]")
+    recalled = await memory_store.recall("上海", scope=MemoryScope.SESSION, scope_id=ctx_mem.session_id)
+    for item in recalled:
+        print(f"    - {item.key}: {item.value}")
+
+    # 演示 memory 工具（通过 ToolExecutor）
+    save_result = await tool_executor.execute(
+        "save_memory",
+        args={"key": "language", "value": "chinese", "scope": "session", "scope_id": ctx_mem.session_id},
+    )
+    print(f"\n  [memory tool] {save_result.content}")
+
+    recall_result = await tool_executor.execute(
+        "recall_memory",
+        args={"query": "language", "scope": "session", "scope_id": ctx_mem.session_id},
+    )
+    print(f"  [memory tool] {recall_result.content}")
+
+    # ── 场景 9: Semantic Memory 语义检索 ──────────────────────────
+    print(f"\n{'═'*56}")
+    print("  场景 9  Semantic Memory — 向量相似度检索")
+    print("═" * 56)
+
+    # 使用 MockEmbeddingProvider 演示语义检索架构
+    # 真实场景会替换为 OpenAI / HuggingFace 等模型
+    semantic_memory = SemanticMemoryStore(embedding_provider=MockEmbeddingProvider(dim=64))
+
+    # 保存几条记忆
+    # 注意：MockEmbeddingProvider 是基于 token 哈希的 Demo 模型，
+    # 真实语义记忆需要接入 OpenAI / HuggingFace 等真实 Embedding 模型。
+    await semantic_memory.save("city", "城市是北京", scope=MemoryScope.USER, scope_id="U1001")
+    await semantic_memory.save("food", "食物是火锅", scope=MemoryScope.USER, scope_id="U1001")
+    await semantic_memory.save("transport", "交通是地铁", scope=MemoryScope.USER, scope_id="U1001")
+
+    # 用不同但语义相关的 query 检索
+    # MockEmbeddingProvider 基于 token 哈希，示例中每个 query 与对应记忆共享关键词
+    queries = ["城市", "食物", "交通"]
+    for q in queries:
+        hits = await semantic_memory.recall(q, scope=MemoryScope.USER, scope_id="U1001", top_k=1)
+        if hits:
+            print(f"  Query: {q!s:12} → [{hits[0].key}] {hits[0].value}")
+        else:
+            print(f"  Query: {q!s:12} → (no match)")
 
     # ── 全局汇总 ──────────────────────────────────────────────────
     print(f"\n{'═'*56}")
