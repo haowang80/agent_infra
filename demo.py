@@ -11,6 +11,7 @@ demo.py — 智能客服系统完整演示
   场景 7  MCP 外部工具   → 通过 stdio 连接 MCP Server 并调用远程工具
   场景 8  Memory 记忆    → 跨轮次保存/检索用户偏好
   场景 9  Semantic Memory → 基于向量相似度的语义检索
+  场景 10 Planner        → 复杂任务拆解（Plan-and-Execute / ReAct）
 
 运行: python demo.py
 依赖: Python 3.11+，无第三方包
@@ -27,13 +28,17 @@ from core.memory           import MemoryScope, InMemoryMemoryStore
 from core.semantic_memory  import SemanticMemoryStore, MockEmbeddingProvider
 from core.tools            import ToolRegistry, ToolExecutor
 from core.mcp        import MCPClient, StdioMCPTransport, MCPAdapter
+from core.planner    import PlanAndExecutePlanner, ReActPlanner
 
 from agents.faq       import FAQAgent
 from agents.order     import OrderAgent
 from agents.complaint import ComplaintAgent
+from agents.weather   import WeatherAgent
 from agents.router    import RouterAgent
+from agents.planner   import PlannerAgent
 
 from tools import register_tools
+from mock_llm import mock_create_plan, mock_react_think
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -57,24 +62,11 @@ async def bootstrap():
     register_tools(tool_registry, memory_store=memory_store)
     tool_executor = ToolExecutor(tool_registry, default_timeout=5.0)
 
-    # ── 注册业务 Agents ──────────────────────────────────────────
-    print("\n[ 3/6  Registry: 注册 Agents ]")
-    faq_agent       = FAQAgent()
-    order_agent     = OrderAgent()
-    complaint_agent = ComplaintAgent()
-
-    # 把 ToolExecutor 和 MemoryStore 注入到每个业务 Agent
-    # Agent 在 __init__ 中声明了 tools=[...]，注入时会校验工具是否存在
-    for agent in [faq_agent, order_agent, complaint_agent]:
-        agent.set_tool_executor(tool_executor)
-        agent.set_memory_store(memory_store)
-        registry.register(agent)
-
     # ── 挂载 Hooks (Harness Engineering) ────────────────────────
     # 关键: tracing / billing 逻辑完全与 agent 代码解耦
     # 通过 hook 注入，不修改任何 agent 代码即可添加横切关注点
 
-    print("\n[ 4/6  Harness: 注册 Hooks ]")
+    print("\n[ 3/6  Harness: 注册 Hooks ]")
 
     async def hook_trace_pre(agent, message, context):
         tracer.start_span(context, agent.name)
@@ -101,7 +93,7 @@ async def bootstrap():
     # ── 连接 MCP Server ──────────────────────────────────────────
     # MCP (Model Context Protocol) 允许外部服务以标准协议暴露工具。
     # 这里通过 stdio 启动一个 demo MCP Server，把其工具镜像到本地 ToolRegistry。
-    print("\n[ 5/6  MCP: 连接外部 MCP Server ]")
+    print("\n[ 4/6  MCP: 连接外部 MCP Server ]")
     mcp_transport = StdioMCPTransport([sys.executable, "mcp_servers/weather_server.py"])
     mcp_client    = MCPClient(mcp_transport)
     await mcp_client.initialize()
@@ -109,12 +101,64 @@ async def bootstrap():
     mcp_adapter = MCPAdapter(mcp_client, tool_registry)
     await mcp_adapter.register_mcp_tools(tags=["mcp", "external"])
 
+    # ── 注册业务 Agents ──────────────────────────────────────────
+    # 注意: WeatherAgent 依赖 MCP 工具 get_weather，因此必须在 MCP 连接完成后注册
+    print("\n[ 5/6  Registry: 注册 Agents ]")
+    faq_agent       = FAQAgent()
+    order_agent     = OrderAgent()
+    complaint_agent = ComplaintAgent()
+    weather_agent   = WeatherAgent()
+
+    # 把 ToolExecutor 和 MemoryStore 注入到每个业务 Agent
+    # Agent 在 __init__ 中声明了 tools=[...]，注入时会校验工具是否存在
+    for agent in [faq_agent, order_agent, complaint_agent, weather_agent]:
+        agent.set_tool_executor(tool_executor)
+        agent.set_memory_store(memory_store)
+        registry.register(agent)
+
     # ── 构建 RouterAgent ─────────────────────────────────────────
     print("\n[ 6/6  RouterAgent: 初始化 ]")
     router = RouterAgent(registry, harness)
 
+    # ── 构建 PlannerAgent（支持两种规划策略）─────────────────────
+    # 生产级设计：PlannerAgent 持有 Harness + Registry + ToolExecutor，
+    # 可以按 capability 把子任务委托给其他 Agent，也可以直接调用工具。
+    planner_tools = ["get_weather", "get_order_status", "search_orders"]
+    planner_capabilities = ["weather_query", "order_query", "faq"]
+
+    plan_and_execute_planner = PlanAndExecutePlanner(
+        plan_fn=mock_create_plan,
+        synthesize_fn=lambda task, plan, results: (
+            f"根据计划执行结果：{'；'.join(r.content for r in results if r.success)}。"
+            f"已为您完成“{task}”的相关查询。"
+        ),
+    )
+    pe_agent = PlannerAgent(
+        name="PlannerAgent(PE)",
+        planner=plan_and_execute_planner,
+        tool_executor=tool_executor,
+        harness=harness,
+        registry=registry,
+        available_tools=planner_tools,
+        available_capabilities=planner_capabilities,
+    )
+    registry.register(pe_agent)
+
+    react_planner = ReActPlanner(think_fn=mock_react_think, max_iterations=5)
+    react_agent = PlannerAgent(
+        name="PlannerAgent(ReAct)",
+        planner=react_planner,
+        tool_executor=tool_executor,
+        harness=harness,
+        registry=registry,
+        available_tools=planner_tools,
+        available_capabilities=planner_capabilities,
+    )
+    registry.register(react_agent)
+
     return harness, router, registry, tracer, billing, runtime, \
-           faq_agent, order_agent, complaint_agent, tool_executor, mcp_client, memory_store
+           faq_agent, order_agent, complaint_agent, weather_agent, \
+           tool_executor, mcp_client, memory_store, pe_agent, react_agent
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -146,7 +190,8 @@ async def main():
     print("═" * 56)
 
     harness, router, registry, tracer, billing, runtime, \
-        faq_agent, order_agent, complaint_agent, tool_executor, mcp_client, memory_store = await bootstrap()
+        faq_agent, order_agent, complaint_agent, weather_agent, \
+        tool_executor, mcp_client, memory_store, pe_agent, react_agent = await bootstrap()
 
     # ── 场景 1-3: 基础路由 ───────────────────────────────────────
     scenarios = [
@@ -293,6 +338,25 @@ async def main():
             print(f"  Query: {q!s:12} → [{hits[0].key}] {hits[0].value}")
         else:
             print(f"  Query: {q!s:12} → (no match)")
+
+    # ── 场景 10: Planner 复杂任务拆解 ────────────────────────────
+    print(f"\n{'═'*56}")
+    print("  场景 10  Planner — 生产级分层架构")
+    print("═" * 56)
+
+    complex_task = "我要出差去北京，帮我查一下北京的天气，再看看我的订单有没有发货"
+
+    print("  [生产级路径] User → RouterAgent → PlannerAgent(PE) → Other Agents")
+    ctx_router = AgentContext()
+    result_router = await harness.run(router, complex_task, ctx_router)
+    print(f"  回复: {result_router.content[:250]}…")
+    tracer.print_trace(ctx_router.trace_id)
+
+    print("\n  [ReAct 直接调用] User → PlannerAgent(ReAct) → Other Agents")
+    ctx_react = AgentContext()
+    result_react = await harness.run(react_agent, complex_task, ctx_react)
+    print(f"  回复: {result_react.content[:250]}…")
+    tracer.print_trace(ctx_react.trace_id)
 
     # ── 全局汇总 ──────────────────────────────────────────────────
     print(f"\n{'═'*56}")

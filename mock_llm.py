@@ -22,9 +22,10 @@ class LLMResponse:
 # ─── 意图分类 ─────────────────────────────────────────────────────────────────
 
 _INTENT_RULES: dict[str, list[str]] = {
-    "order_query": ["订单", "快递", "发货", "物流", "包裹", "到了吗", "查询", "寄到"],
-    "complaint":   ["投诉", "差评", "退款", "不满意", "坏了", "质量差", "赔偿"],
-    "faq":         ["怎么", "什么", "如何", "为什么", "介绍", "说明", "帮助", "政策", "退货", "运费"],
+    "complex_task": ["出差", "帮我", "并且", "同时", "查一下", "再看看", "先...再"],
+    "order_query":  ["订单", "快递", "发货", "物流", "包裹", "到了吗", "查询", "寄到"],
+    "complaint":    ["投诉", "差评", "退款", "不满意", "坏了", "质量差", "赔偿"],
+    "faq":          ["怎么", "什么", "如何", "为什么", "介绍", "说明", "帮助", "政策", "退货", "运费"],
 }
 
 async def mock_classify_intent(message: str) -> LLMResponse:
@@ -125,5 +126,139 @@ async def mock_answer(domain: str, message: str) -> LLMResponse:
         content=answer,
         input_tokens=len(message) // 2 + 80,   # system prompt 较长
         output_tokens=len(answer) // 4,
+        model="mock-sonnet",
+    )
+
+
+# ─── 复杂任务规划 ──────────────────────────────────────────────────────────────
+
+async def mock_create_plan(
+    task: str,
+    available_tools: list[str],
+    available_capabilities: list[str],
+) -> LLMResponse:
+    """
+    模拟 LLM 做任务规划 — Plan-and-Execute 模式。
+
+    生产级策略:
+      优先把子任务委托给具备对应 capability 的 Agent，而不是直接调用工具。
+      这样 Planner 可以复用现有业务 Agent，而不是重复实现工具逻辑。
+    """
+    await asyncio.sleep(0.06)
+
+    steps = []
+
+    # 示例任务: "我要出差去北京，查天气并看看订单发货了没"
+    if "天气" in task or "出差" in task or "北京" in task:
+        if "weather_query" in available_capabilities:
+            # 生产级：委托给 weather agent（虽然本 demo 中是 MCP 天气工具代理）
+            steps.append({
+                "id": "step_1",
+                "description": "查询北京天气",
+                "capability": "weather_query",
+                "message": "北京天气怎么样？",
+            })
+        elif "get_weather" in available_tools:
+            # 降级：直接调用工具
+            steps.append({
+                "id": "step_1",
+                "description": "查询Beijing天气",
+                "tool": "get_weather",
+                "args": {"city": "Beijing", "unit": "C"},
+            })
+
+    if "订单" in task or "发货" in task or "物流" in task:
+        if "order_query" in available_capabilities:
+            steps.append({
+                "id": "step_2",
+                "description": "查询订单发货状态",
+                "capability": "order_query",
+                "message": "我的订单发货了吗？",
+            })
+        elif "get_order_status" in available_tools:
+            steps.append({
+                "id": "step_2",
+                "description": "查询订单状态",
+                "tool": "get_order_status",
+                "args": {"order_id": "2024A001"},
+            })
+        elif "search_orders" in available_tools:
+            steps.append({
+                "id": "step_2",
+                "description": "查询用户订单列表",
+                "tool": "search_orders",
+                "args": {"user_id": "U1001", "limit": 1},
+            })
+
+    # 如果没有识别到特定动作，生成一个直接回答步骤
+    if not steps:
+        steps.append({
+            "id": "step_1",
+            "description": "直接回答用户问题",
+        })
+
+    plan = {
+        "steps": steps,
+        "reasoning": f"将任务拆分为 {len(steps)} 个步骤，优先委托给对应 capability 的 Agent 完成。",
+    }
+
+    content = json.dumps(plan, ensure_ascii=False)
+    return LLMResponse(
+        content=content,
+        input_tokens=len(task) // 2 + 50,
+        output_tokens=len(content) // 4,
+        model="mock-sonnet",
+    )
+
+
+async def mock_react_think(
+    task: str,
+    history: list[dict],
+    available_tools: list[str],
+    available_capabilities: list[str],
+) -> LLMResponse:
+    """
+    模拟 LLM 做 ReAct 推理 — 根据任务和历史决定下一步动作。
+
+    返回格式（简化）:
+      finish:<final_answer>          → 任务完成
+      action:<tool_name>:<json_args> → 调用工具（降级路径）
+      agent:<capability>:<message>   → 委托给具备某 capability 的 Agent（生产级首选）
+    """
+    await asyncio.sleep(0.05)
+
+    # 已完成的动作数量
+    completed = len([h for h in history if h.get("type") == "observation"])
+
+    # ReAct 策略：优先按 capability 委托 agent，没有 capability 再降级到工具
+    if completed == 0 and ("天气" in task or "出差" in task):
+        if "weather_query" in available_capabilities:
+            content = "agent:weather_query:北京天气怎么样？"
+        elif "get_weather" in available_tools:
+            action = json.dumps({"city": "Beijing", "unit": "C"}, ensure_ascii=False)
+            content = f"action:get_weather:{action}"
+        else:
+            content = "finish:没有可用的天气查询能力。"
+    elif completed == 1 and ("订单" in task or "发货" in task):
+        if "order_query" in available_capabilities:
+            content = "agent:order_query:我的订单发货了吗？"
+        elif "get_order_status" in available_tools:
+            action = json.dumps({"order_id": "2024A001"}, ensure_ascii=False)
+            content = f"action:get_order_status:{action}"
+        elif "search_orders" in available_tools:
+            action = json.dumps({"user_id": "U1001", "limit": 1}, ensure_ascii=False)
+            content = f"action:search_orders:{action}"
+        else:
+            content = "finish:已完成当前可执行步骤。"
+    else:
+        # 综合历史 observations 给出最终答案
+        observations = [h.get("content", "") for h in history if h.get("type") == "observation"]
+        summary = "；".join(observations) if observations else "已完成所有可执行步骤"
+        content = f"finish:{summary}。已为您完成“{task}”的相关查询。"
+
+    return LLMResponse(
+        content=content,
+        input_tokens=len(task) // 2 + len(json.dumps(history, ensure_ascii=False)) // 4 + 40,
+        output_tokens=len(content) // 4,
         model="mock-sonnet",
     )

@@ -20,6 +20,7 @@
   - [6. 熔断器](#6-熔断器)
   - [7. 分布式追踪](#7-分布式追踪)
   - [8. 计费与预算](#8-计费与预算)
+  - [9. Planner 规划器](#9-planner-规划器)
 - [执行流程](#执行流程)
 - [Demo 场景](#demo-场景)
 - [扩展方向](#扩展方向)
@@ -49,7 +50,9 @@ agent_infra/
 │   ├── router.py          # 路由 Agent：意图分类 + capability 路由
 │   ├── faq.py             # FAQ 业务 Agent
 │   ├── order.py           # 订单/物流业务 Agent
-│   └── complaint.py       # 投诉/退款业务 Agent
+│   ├── complaint.py       # 投诉/退款业务 Agent
+│   ├── weather.py         # 天气查询 Agent（被 Planner 委托）
+│   └── planner.py         # 复杂任务规划 Agent
 ├── core/                   # 基础设施层
 │   ├── runtime.py         # Agent 执行引擎：上下文、超时、重试、并发
 │   ├── harness.py         # 执行框架：Hook + 熔断器
@@ -58,6 +61,7 @@ agent_infra/
 │   ├── mcp.py             # MCP（Model Context Protocol）协议适配层
 │   ├── memory.py          # 记忆存储抽象与实现
 │   ├── semantic_memory.py # 语义记忆：Embedding + 向量检索
+│   ├── planner.py         # 复杂任务规划：Plan-and-Execute / ReAct / capability 委托
 │   ├── monitoring.py      # 分布式追踪 + 聚合指标
 │   └── billing.py         # Token 计费 + 预算控制
 ├── tools/                  # 本地业务工具集合
@@ -202,34 +206,87 @@ hits = await semantic_memory.recall("城市", scope=MemoryScope.USER, scope_id="
 - `print_report()` 输出账单汇总
 - `check_budget()` 可在 `pre_execute` Hook 中拦截超预算请求
 
+### 9. Planner 规划器
+
+[`core/planner.py`](core/planner.py) 提供复杂任务规划与执行框架：
+
+- `Plan` / `PlanStep` / `PlanResult`：计划、步骤、结果的数据模型
+- `StepExecutor`：步骤执行抽象，统一工具调用与 capability 委托
+- `PlanAndExecutePlanner`：先一次性生成完整计划，再顺序执行
+- `ReActPlanner`：每一步先思考（Thought）→ 行动（Action）→ 观察（Observation），循环直到完成
+- `PlannerAgent`：把 Planner 包装成普通 Agent，复用 Harness / Tracing / Billing
+
+生产级关键设计：**Planner 不直接调用工具，而是按 capability 委托给其他 Agent**。
+这样 Planner 可以复用现有业务 Agent（如 `WeatherAgent`、`OrderAgent`），而不是重复实现工具逻辑。
+
+```python
+from core.planner import PlanAndExecutePlanner, ReActPlanner
+from agents.planner import PlannerAgent
+from mock_llm import mock_create_plan, mock_react_think
+
+pe_planner = PlanAndExecutePlanner(plan_fn=mock_create_plan, synthesize_fn=...)
+pe_agent = PlannerAgent(
+    planner=pe_planner,
+    tool_executor=tool_executor,
+    harness=harness,
+    registry=registry,
+    available_tools=["get_weather", "get_order_status"],
+    available_capabilities=["weather_query", "order_query"],
+)
+```
+
+执行时生成的调用树：
+
+```
+RouterAgent
+└── PlannerAgent(PE)
+    ├── WeatherAgent
+    └── OrderAgent
+```
+
+两种模式对比：
+
+| 模式 | 特点 | 适用场景 |
+|------|------|----------|
+| **Plan-and-Execute** | 先规划后执行，结构清晰 | 步骤可预先确定、容错要求不高的任务 |
+| **ReAct** | 边思考边执行，动态调整 | 需要根据中间结果决策的开放式任务 |
+
+真实场景下，`mock_create_plan` / `mock_react_think` 会替换为真实 LLM 调用。
+
 ---
 
 ## 执行流程
 
-以一条订单查询为例：
+以一条复杂任务（出差查天气 + 查订单）为例：
 
 1. `demo.py` 创建 `AgentContext`，调用 `harness.run(router, message, ctx)`
 2. `Harness` 触发 `pre_execute` Hook → `Tracer.start_span()`
-3. `RouterAgent` 调用 `mock_classify_intent()` 得到意图 `order_query`
-4. `registry.discover("order_query")` 返回 `OrderAgent`
-5. `RouterAgent` 用 `ctx.child()` 创建子上下文，调用 `harness.run(OrderAgent, ...)`
-6. `OrderAgent` 抽取 `user_id` / `order_id`，调用 `track_logistics` 工具
-7. `Harness` 触发 `post_execute` Hook → `Tracer.end_span()` + `BillingTracker.record()`
-8. 结果返回给 RouterAgent，再返回外层
+3. `RouterAgent` 调用 `mock_classify_intent()` 得到意图 `complex_task`
+4. `registry.discover("complex_task")` 返回 `PlannerAgent(PE)`
+5. `RouterAgent` 用 `ctx.child()` 创建子上下文，调用 `harness.run(PlannerAgent, ...)`
+6. `PlannerAgent` 生成 Plan：
+   - Step 1: 委托 `weather_query` → `WeatherAgent`
+   - Step 2: 委托 `order_query` → `OrderAgent`
+7. `PlannerAgent` 通过 `AgentStepExecutor` 调用 `harness.run(WeatherAgent, ...)` 和 `harness.run(OrderAgent, ...)`
+8. 每个子 Agent 的调用都经过 Harness，自动触发 Tracing / Billing / Circuit Breaker
+9. 结果返回给 PlannerAgent 综合，再返回 RouterAgent，最后返回外层
 
 最终形成如下调用树：
 
 ```
 RouterAgent
-└── OrderAgent
-    └── track_logistics (Tool)
+└── PlannerAgent(PE)
+    ├── WeatherAgent
+    │   └── get_weather (MCP Tool)
+    └── OrderAgent
+        └── search_orders / get_order_status (Tool)
 ```
 
 ---
 
 ## Demo 场景
 
-[`demo.py`](demo.py) 演示了 9 个场景：
+[`demo.py`](demo.py) 演示了 10 个场景：
 
 | 场景 | 说明 |
 |------|------|
@@ -242,6 +299,7 @@ RouterAgent
 | 7 MCP 外部工具 | 通过 stdio 连接 weather MCP Server 并调用 `get_weather` |
 | 8 Memory 记忆 | 跨轮次保存/检索用户偏好 |
 | 9 Semantic Memory | 基于 Embedding + 向量相似度的语义检索 |
+| 10 Planner | 复杂任务拆解：Plan-and-Execute 与 ReAct |
 
 ---
 
@@ -251,7 +309,6 @@ RouterAgent
 |------|------|
 | **Sandbox** | 为代码生成类 Agent 提供安全执行环境 |
 | **Guardrails** | 输入/输出/动作安全策略，防止注入和误操作 |
-| **Planner** | 复杂任务拆解 + ReAct / Plan-and-Execute |
 | **Human-in-the-Loop** | 高风险操作的人工审批节点 |
 | **Eval Framework** | 测试数据集、成功率、成本、延迟指标 |
 | **Multi-Tenancy** | 租户隔离、配额管理、命名空间注册 |
